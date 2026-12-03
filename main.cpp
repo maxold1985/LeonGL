@@ -129,24 +129,52 @@ struct OrbitCamera {
 };
 
 int main(int argc,char** argv){try{if(!glfwInit())throw std::runtime_error("GLFW init failed");glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);auto w=glfwCreateWindow(1280,720,"LeoGL - OpenGL",nullptr,nullptr);if(!w)throw std::runtime_error("Window failed");glfwMakeContextCurrent(w);glewExperimental=GL_TRUE;if(glewInit()!=GLEW_OK)throw std::runtime_error("GLEW failed");glfwSwapInterval(1);glEnable(GL_DEPTH_TEST);GLuint p=program();auto path=argc>1?std::filesystem::path(argv[1]):std::filesystem::absolute(argv[0]).parent_path()/"assets/MS-Leo_Sketchfab.glb";Model model(path.string());Mesh floor;floor.base={{{-50,0,-50},{0,1,0},{0,0}},{{50,0,-50},{0,1,0},{1,0}},{{50,0,50},{0,1,0},{1,1}},{{-50,0,50},{0,1,0},{0,1}}};floor.tex=model.white;floor.tint={.24f,.32f,.25f,1};upload(floor,{0,2,1,0,3,2});vec3 pos(0);float yaw=0; OrbitCamera camera; camera.attach(w);double last=glfwGetTime(),clock=0;int run=-1;
-std::string requested=argc>2?argv[2]:"running.001";
-for(unsigned i=0;i<model.scene->mNumAnimations;++i){
-    std::string name=model.scene->mAnimations[i]->mName.C_Str();
-    if(name==requested){run=static_cast<int>(i);break;}
+// Resolve the exact running clip, including Assimp FBX stack prefixes.
+for (unsigned i = 0; i < model.scene->mNumAnimations; ++i) {
+    std::string name = model.scene->mAnimations[i]->mName.C_Str();
+    if (name == "running.001") { run = static_cast<int>(i); break; }
 }
-if(run<0){
-    std::cerr<<"Animation not found: "<<requested<<"\n";
-    unsigned best=0;
-    for(unsigned i=0;i<model.scene->mNumAnimations;++i){
-        auto a=model.scene->mAnimations[i];
-        std::string name=a->mName.C_Str();
-        if(name.rfind("running",0)==0 && (run<0 || a->mNumChannels>best)){
-            run=static_cast<int>(i);best=a->mNumChannels;
+if (run < 0) {
+    for (unsigned i = 0; i < model.scene->mNumAnimations; ++i) {
+        std::string name = model.scene->mAnimations[i]->mName.C_Str();
+        auto separator = name.find_last_of("|:");
+        if (separator != std::string::npos && name.substr(separator + 1) == "running.001") {
+            run = static_cast<int>(i);
+            break;
         }
     }
 }
-if(run<0 && model.scene->mNumAnimations)run=0;
-if(run>=0)std::cout<<"Selected animation: "<<model.scene->mAnimations[run]->mName.C_Str()<<"\n";
-else std::cerr<<"No running animation found\n";
+if (run >= 0) std::cout << "Running animation: " << model.scene->mAnimations[run]->mName.C_Str() << "\n";
+else std::cerr << "Missing running.001; movement will use bind pose.\n";
+
+int preview = run >= 0 ? run : (model.scene->mNumAnimations ? 0 : -1);
+int previousClip = -1;
 bool nextWasDown=false, uvWasDown=false, flipUV=!model.fbx; bool debugWasDown=false; int debugMode=0;
-auto key=[&](int k){return glfwGetKey(w,k)==GLFW_PRESS;};while(!glfwWindowShouldClose(w)){glfwPollEvents();bool debugDown=key(GLFW_KEY_F5);if(debugDown&&!debugWasDown){debugMode=(debugMode+1)%4;const char* modes[]={"Lit","Texture only","Gray","Normals"};std::cout<<"Render mode: "<<modes[debugMode]<<"\n";}debugWasDown=debugDown;bool uvDown=key(GLFW_KEY_F4);if(uvDown&&!uvWasDown){flipUV=!flipUV;std::cout<<"UV flip: "<<flipUV<<"\n";}uvWasDown=uvDown;bool nextDown=key(GLFW_KEY_F2);if(nextDown&&!nextWasDown&&model.scene->mNumAnimations){run=(run+1)%static_cast<int>(model.scene->mNumAnimations);clock=0;std::cout<<"Selected animation: "<<model.scene->mAnimations[run]->mName.C_Str()<<"\n";}nextWasDown=nextDown;double now=glfwGetTime();float dt=float(std::min(now-last,.05));last=now;if(key(GLFW_KEY_ESCAPE))glfwSetWindowShouldClose(w,1);camera.update(w, dt); vec3 forward=camera.forward(),right=camera.right();vec3 d=forward*float(key(GLFW_KEY_W)-key(GLFW_KEY_S))+right*float(key(GLFW_KEY_D)-key(GLFW_KEY_A));bool moving=length(d)>.01f;if(moving){d=normalize(d);pos+=d*dt*(key(GLFW_KEY_LEFT_SHIFT)?6.f:3.f);yaw=atan2(d.x,d.z);clock+=dt*(key(GLFW_KEY_LEFT_SHIFT)?1.5:1.0);}else if(key(GLFW_KEY_F3))clock+=dt;else clock=0;const aiAnimation* a=(moving||key(GLFW_KEY_F3))&&run>=0?model.scene->mAnimations[run]:nullptr;model.pose(a,clock);int width,height;glfwGetFramebufferSize(w,&width,&height);if(height==0)continue;glViewport(0,0,width,height);glClearColor(.15f,.21f,.3f,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);glUseProgram(p);glUniform1i(glGetUniformLocation(p,"flipUV"),flipUV?1:0);mat4 vp=perspective(radians(55.f),float(width)/height,.1f,150.f)*camera.view(pos);auto draw=[&](Mesh& m,mat4 world){mat4 mvp=vp*world;glUniformMatrix4fv(glGetUniformLocation(p,"mvp"),1,GL_FALSE,value_ptr(mvp));glUniformMatrix4fv(glGetUniformLocation(p,"model"),1,GL_FALSE,value_ptr(world));glUniform4fv(glGetUniformLocation(p,"tint"),1,value_ptr(m.tint));glBindTexture(GL_TEXTURE_2D,m.tex);glBindVertexArray(m.vao);glDrawElements(GL_TRIANGLES,m.count,GL_UNSIGNED_INT,nullptr);};glUniform1i(glGetUniformLocation(p,"debugMode"),0);draw(floor,mat4(1));glUniform1i(glGetUniformLocation(p,"debugMode"),debugMode);mat4 world=translate(mat4(1),pos)*rotate(mat4(1),yaw,vec3(0,1,0))*scale(mat4(1),vec3(model.scale))*translate(mat4(1),-model.center);for(auto& m:model.meshes)draw(m,world);glfwSwapBuffers(w);}glfwTerminate();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';glfwTerminate();return 1;}}
+auto key=[&](int k){return glfwGetKey(w,k)==GLFW_PRESS;};while(!glfwWindowShouldClose(w)){glfwPollEvents();bool debugDown=key(GLFW_KEY_F5);if(debugDown&&!debugWasDown){debugMode=(debugMode+1)%4;const char* modes[]={"Lit","Texture only","Gray","Normals"};std::cout<<"Render mode: "<<modes[debugMode]<<"\n";}debugWasDown=debugDown;bool uvDown=key(GLFW_KEY_F4);if(uvDown&&!uvWasDown){flipUV=!flipUV;std::cout<<"UV flip: "<<flipUV<<"\n";}uvWasDown=uvDown;bool nextDown=key(GLFW_KEY_F2);if(nextDown&&!nextWasDown&&model.scene->mNumAnimations){preview=(preview+1)%static_cast<int>(model.scene->mNumAnimations);previousClip=-1;std::cout<<"Preview animation: "<<model.scene->mAnimations[preview]->mName.C_Str()<<"\n";}nextWasDown=nextDown;double now=glfwGetTime();float dt=float(std::min(now-last,.05));last=now;if(key(GLFW_KEY_ESCAPE))glfwSetWindowShouldClose(w,1);camera.update(w, dt);
+        const bool focused = glfwGetWindowAttrib(w, GLFW_FOCUSED) == GLFW_TRUE;
+        vec3 direction(0.0f);
+        if (focused) {
+            direction = camera.forward() * float(key(GLFW_KEY_W) - key(GLFW_KEY_S))
+                      + camera.right() * float(key(GLFW_KEY_D) - key(GLFW_KEY_A));
+        }
+        const bool moving = glm::dot(direction, direction) > 0.0001f;
+        const bool sprint = focused && (key(GLFW_KEY_LEFT_SHIFT) || key(GLFW_KEY_RIGHT_SHIFT));
+        if (moving) {
+            direction = glm::normalize(direction);
+            const float speed = sprint ? 6.0f : 3.0f;
+            pos += direction * speed * dt;
+            // Model forward axis is assumed to be +Z.
+            const float targetYaw = std::atan2(direction.x, direction.z);
+            const float deltaYaw = std::remainder(targetYaw - yaw, glm::radians(360.0f));
+            yaw += deltaYaw * (1.0f - std::exp(-12.0f * dt));
+        }
+
+        const int clip = moving ? run : ((focused && key(GLFW_KEY_F3)) ? preview : -1);
+        if (clip != previousClip) {
+            clock = 0.0;
+            previousClip = clip;
+        } else if (clip >= 0) {
+            clock += dt * (moving && sprint ? 2.0 : 1.0);
+        }
+        const aiAnimation* a = clip >= 0 ? model.scene->mAnimations[clip] : nullptr;
+        model.pose(a,clock);int width,height;glfwGetFramebufferSize(w,&width,&height);if(height==0)continue;glViewport(0,0,width,height);glClearColor(.15f,.21f,.3f,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);glUseProgram(p);glUniform1i(glGetUniformLocation(p,"flipUV"),flipUV?1:0);mat4 vp=perspective(radians(55.f),float(width)/height,.1f,150.f)*camera.view(pos);auto draw=[&](Mesh& m,mat4 world){mat4 mvp=vp*world;glUniformMatrix4fv(glGetUniformLocation(p,"mvp"),1,GL_FALSE,value_ptr(mvp));glUniformMatrix4fv(glGetUniformLocation(p,"model"),1,GL_FALSE,value_ptr(world));glUniform4fv(glGetUniformLocation(p,"tint"),1,value_ptr(m.tint));glBindTexture(GL_TEXTURE_2D,m.tex);glBindVertexArray(m.vao);glDrawElements(GL_TRIANGLES,m.count,GL_UNSIGNED_INT,nullptr);};glUniform1i(glGetUniformLocation(p,"debugMode"),0);draw(floor,mat4(1));glUniform1i(glGetUniformLocation(p,"debugMode"),debugMode);mat4 world=translate(mat4(1),pos)*rotate(mat4(1),yaw,vec3(0,1,0))*scale(mat4(1),vec3(model.scale))*translate(mat4(1),-model.center);for(auto& m:model.meshes)draw(m,world);glfwSwapBuffers(w);}glfwTerminate();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';glfwTerminate();return 1;}}
