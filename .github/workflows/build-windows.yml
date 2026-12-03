@@ -1,0 +1,64 @@
+name: Build LeonGL Windows
+
+on:
+  push:
+    branches: [mainn]
+  pull_request:
+    branches: [mainn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_DEFAULT_TRIPLET: x64-windows
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-cache,readwrite"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare vcpkg cache
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force vcpkg-cache | Out-Null
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-windows-2022-x64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-windows-2022-x64-
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts/buildsystems/vcpkg.cmake'
+          if (!(Test-Path $toolchain)) { throw "vcpkg toolchain not found" }
+          cmake -S . -B build-msvc -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_MANIFEST_MODE=ON -DVCPKG_MANIFEST_INSTALL=ON -DVCPKG_APPLOCAL_DEPS=ON
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build-msvc --config Release --parallel
+
+      - name: Package executable and DLLs
+        shell: pwsh
+        run: |
+          $out = 'build-msvc/Release'
+          if (!(Test-Path "$out/LeoGL.exe")) { throw "LeoGL.exe not found" }
+          New-Item -ItemType Directory -Force dist/assets | Out-Null
+          Copy-Item "$out/LeoGL.exe" dist/
+          Get-ChildItem "$out/*.dll" | Copy-Item -Destination dist/
+          Copy-Item README.md dist/
+          Set-Content dist/assets/README.txt "Place your FBX or GLB model here."
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeonGL-Windows-x64-Release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
