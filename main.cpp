@@ -1,0 +1,106 @@
+#include <GL/glew.h>
+#include <GLFW/glfw3.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#include <vector>
+#include <unordered_map>
+#include <string>
+#include <iostream>
+#include <filesystem>
+#include <algorithm>
+#include <stdexcept>
+#include <cmath>
+#include <type_traits>
+#include <cstddef>
+#include <cctype>
+using namespace glm;
+mat4 matrix(const aiMatrix4x4& a){return transpose(mat4(a.a1,a.a2,a.a3,a.a4,a.b1,a.b2,a.b3,a.b4,a.c1,a.c2,a.c3,a.c4,a.d1,a.d2,a.d3,a.d4));}
+vec3 v3(aiVector3D a){return {a.x,a.y,a.z};}
+quat q4(aiQuaternion a){return {a.w,a.x,a.y,a.z};}
+GLuint shader(GLenum type,const char* src){GLuint s=glCreateShader(type);glShaderSource(s,1,&src,nullptr);glCompileShader(s);GLint ok;glGetShaderiv(s,GL_COMPILE_STATUS,&ok);if(!ok){char log[4096];glGetShaderInfoLog(s,4096,nullptr,log);throw std::runtime_error(log);}return s;}
+GLuint program(){const char* vs=R"(#version 330 core
+layout(location=0) in vec3 p;layout(location=1) in vec3 n;layout(location=2) in vec2 uv;uniform mat4 mvp;uniform mat4 model;out vec3 N;out vec2 U;void main(){gl_Position=mvp*vec4(p,1);N=mat3(transpose(inverse(model)))*n;U=vec2(uv.x,1.0-uv.y);})";const char* fs=R"(#version 330 core
+in vec3 N;in vec2 U;uniform sampler2D tex;uniform vec4 tint;uniform int flipUV;uniform int debugMode;out vec4 color;
+void main(){
+    vec4 raw=texture(tex,flipUV!=0?U:vec2(U.x,1.0-U.y));
+    vec3 normal=length(N)>0.00001?normalize(N):vec3(0,1,0);
+    if(debugMode==2){color=vec4(0.7,0.7,0.7,1);return;}
+    if(debugMode==3){color=vec4(normal*0.5+0.5,1);return;}
+    if(debugMode==1){color=vec4(raw.rgb,1);return;}
+    vec4 c=raw*tint;
+    if(c.a<0.5)discard;
+    float l=0.75+0.25*max(dot(normal,normalize(vec3(0.5,1,0.7))),0.0);
+    color=vec4(c.rgb*l,c.a);
+})";GLuint p=glCreateProgram(),a=shader(GL_VERTEX_SHADER,vs),b=shader(GL_FRAGMENT_SHADER,fs);glAttachShader(p,a);glAttachShader(p,b);glLinkProgram(p);glDeleteShader(a);glDeleteShader(b);GLint ok;glGetProgramiv(p,GL_LINK_STATUS,&ok);if(!ok)throw std::runtime_error("Shader link failed");return p;}
+struct Vertex{vec3 p,n;vec2 uv;};
+struct Mesh{GLuint vao=0,vbo=0,ebo=0,tex=0;GLsizei count=0;vec4 tint{1};std::vector<Vertex> base,posed;const aiMesh* src=nullptr;const aiNode* node=nullptr;};
+GLuint texture(const unsigned char* pixels,int w,int h){GLuint t;glGenTextures(1,&t);glBindTexture(GL_TEXTURE_2D,t);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);glGenerateMipmap(GL_TEXTURE_2D);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST_MIPMAP_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);return t;}
+void upload(Mesh& m,const std::vector<unsigned>& idx){glGenVertexArrays(1,&m.vao);glBindVertexArray(m.vao);glGenBuffers(1,&m.vbo);glBindBuffer(GL_ARRAY_BUFFER,m.vbo);glBufferData(GL_ARRAY_BUFFER,m.base.size()*sizeof(Vertex),m.base.data(),GL_DYNAMIC_DRAW);glGenBuffers(1,&m.ebo);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m.ebo);glBufferData(GL_ELEMENT_ARRAY_BUFFER,idx.size()*sizeof(unsigned),idx.data(),GL_STATIC_DRAW);for(int i=0;i<3;++i){glEnableVertexAttribArray(i);glVertexAttribPointer(i,i==2?2:3,GL_FLOAT,GL_FALSE,sizeof(Vertex),(void*)(i==0?offsetof(Vertex,p):i==1?offsetof(Vertex,n):offsetof(Vertex,uv)));}m.count=(GLsizei)idx.size();}
+template<class K,class V,class F> V sample(const K* keys,unsigned count,double t,V fallback,F convert){if(!count)return fallback;if(count==1||t<=keys[0].mTime)return convert(keys[0].mValue);for(unsigned i=1;i<count;++i)if(t<=keys[i].mTime){float a=float((t-keys[i-1].mTime)/(keys[i].mTime-keys[i-1].mTime));if constexpr(std::is_same_v<V,quat>)return normalize(slerp(convert(keys[i-1].mValue),convert(keys[i].mValue),a));else return mix(convert(keys[i-1].mValue),convert(keys[i].mValue),a);}return convert(keys[count-1].mValue);}
+struct Model{Assimp::Importer importer;const aiScene* scene;std::vector<Mesh> meshes;std::unordered_map<std::string,mat4> globals;std::unordered_map<std::string,const aiNodeAnim*> channels;std::filesystem::path directory; std::unordered_map<std::string,GLuint> textures; bool fbx=false; GLuint white;float scale=1;vec3 center{0};
+Model(const std::string& path){directory=std::filesystem::absolute(path).parent_path(); auto ext=std::filesystem::path(path).extension().string(); std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));}); fbx=ext==".fbx"; scene=importer.ReadFile(path,aiProcess_Triangulate|aiProcess_GenSmoothNormals|aiProcess_LimitBoneWeights);if(!scene||!scene->mRootNode)throw std::runtime_error(importer.GetErrorString());if(!scene->HasMeshes())throw std::runtime_error("Model has no meshes"); std::cout<<"Model: "<<path<<" | meshes: "<<scene->mNumMeshes<<" | animations: "<<scene->mNumAnimations<<"\n"; unsigned char px[]={255,255,255,255};white=texture(px,1,1);load(scene->mRootNode);pose(nullptr,0);vec3 lo(1e20f),hi(-1e20f);for(auto& m:meshes)for(auto& v:m.posed){lo=min(lo,v.p);hi=max(hi,v.p);}scale=2.5f/std::max(hi.y-lo.y,0.001f);center={(lo.x+hi.x)/2,lo.y,(lo.z+hi.z)/2};for(unsigned i=0;i<scene->mNumAnimations;++i)std::cout<<i<<": "<<scene->mAnimations[i]->mName.C_Str()<<"\n";}
+GLuint loadTexture(const aiString& name){
+    std::string key=name.C_Str(); auto cached=textures.find(key); if(cached!=textures.end())return cached->second;
+    GLuint result=white; const aiTexture* t=scene->GetEmbeddedTexture(key.c_str());
+    if(t){
+        if(t->mHeight==0){int w,h,n; auto pixels=stbi_load_from_memory(reinterpret_cast<const unsigned char*>(t->pcData),static_cast<int>(t->mWidth),&w,&h,&n,4); if(pixels){result=texture(pixels,w,h);stbi_image_free(pixels);}}
+        else {std::vector<unsigned char> rgba; for(unsigned k=0;k<t->mWidth*t->mHeight;++k){auto x=t->pcData[k];rgba.insert(rgba.end(),{x.r,x.g,x.b,x.a});}result=texture(rgba.data(),t->mWidth,t->mHeight);}
+    } else {
+        std::string normalized=key;std::replace(normalized.begin(),normalized.end(),'\\','/');std::filesystem::path ref(normalized);
+        for(const auto& candidate: {directory/ref, directory/ref.filename(),directory/"textures"/ref.filename()}){
+            int w,h,n; auto pixels=stbi_load(candidate.string().c_str(),&w,&h,&n,4); if(pixels){result=texture(pixels,w,h);stbi_image_free(pixels);break;}
+        }
+    }
+    if(result==white)std::cerr<<"Texture not loaded: "<<key<<"\n";
+    textures[key]=result;return result;
+}
+void load(const aiNode* node){
+    for(unsigned j=0;j<node->mNumMeshes;++j){
+        Mesh m; m.node=node;m.src=scene->mMeshes[node->mMeshes[j]];auto s=m.src;
+        auto mat=scene->mMaterials[s->mMaterialIndex];aiColor4D c;
+        if(mat->Get(AI_MATKEY_BASE_COLOR,c)==AI_SUCCESS||mat->Get(AI_MATKEY_COLOR_DIFFUSE,c)==AI_SUCCESS)m.tint={c.r,c.g,c.b,c.a};
+        aiString path;unsigned uvIndex=0;m.tex=white;
+        if(mat->GetTexture(aiTextureType_BASE_COLOR,0,&path,nullptr,&uvIndex)==AI_SUCCESS||mat->GetTexture(aiTextureType_DIFFUSE,0,&path,nullptr,&uvIndex)==AI_SUCCESS)m.tex=loadTexture(path);
+        // FBX diffuse may be black even when a valid diffuse texture exists.
+        if(fbx && m.tex!=white) m.tint=vec4(1);
+        else if(fbx && std::max({m.tint.r,m.tint.g,m.tint.b})<0.05f) m.tint=vec4(0.7f,0.7f,0.7f,1);
+        std::cout<<"Material: "<<mat->GetName().C_Str()<<" | texture: "<<(m.tex!=white?"loaded":"fallback")<<" | tint: "<<m.tint.r<<","<<m.tint.g<<","<<m.tint.b<<"\n";
+        if(uvIndex>=AI_MAX_NUMBER_OF_TEXTURECOORDS||!s->HasTextureCoords(uvIndex))uvIndex=0;
+        for(unsigned i=0;i<s->mNumVertices;++i)m.base.push_back({v3(s->mVertices[i]),s->HasNormals()?v3(s->mNormals[i]):vec3(0,1,0),s->HasTextureCoords(uvIndex)?vec2(s->mTextureCoords[uvIndex][i].x,s->mTextureCoords[uvIndex][i].y):vec2(0)});
+        std::vector<unsigned> idx;for(unsigned i=0;i<s->mNumFaces;++i)if(s->mFaces[i].mNumIndices==3)for(unsigned k=0;k<3;++k)idx.push_back(s->mFaces[i].mIndices[k]);
+        upload(m,idx);meshes.push_back(std::move(m));
+    }
+    for(unsigned i=0;i<node->mNumChildren;++i)load(node->mChildren[i]);
+}
+void hierarchy(const aiNode* n,mat4 parent,double t){mat4 local=matrix(n->mTransformation);auto it=channels.find(n->mName.C_Str());if(it!=channels.end()){auto a=it->second;aiVector3D s,p;aiQuaternion r;n->mTransformation.Decompose(s,r,p);vec3 P=sample(a->mPositionKeys,a->mNumPositionKeys,t,v3(p),v3),S=sample(a->mScalingKeys,a->mNumScalingKeys,t,v3(s),v3);quat R=sample(a->mRotationKeys,a->mNumRotationKeys,t,q4(r),q4);local=translate(mat4(1),P)*mat4_cast(R)*glm::scale(mat4(1),S);}mat4 g=parent*local;globals[n->mName.C_Str()]=g;for(unsigned i=0;i<n->mNumChildren;++i)hierarchy(n->mChildren[i],g,t);}
+void pose(const aiAnimation* a,double seconds){channels.clear();double t=0;if(a){double rate=a->mTicksPerSecond>0?a->mTicksPerSecond:25;t=a->mDuration>0?std::fmod(seconds*rate,a->mDuration):0;for(unsigned i=0;i<a->mNumChannels;++i)channels[a->mChannels[i]->mNodeName.C_Str()]=a->mChannels[i];}hierarchy(scene->mRootNode,mat4(1),t);for(auto& m:meshes){m.posed=m.base;std::vector<float> weights(m.base.size(),0);for(auto& v:m.posed){v.p=vec3(0);v.n=vec3(0);}for(unsigned b=0;b<m.src->mNumBones;++b){auto bone=m.src->mBones[b];mat4 g=globals.at(bone->mName.C_Str())*matrix(bone->mOffsetMatrix);mat3 normal=transpose(inverse(mat3(g)));for(unsigned k=0;k<bone->mNumWeights;++k){auto w=bone->mWeights[k];auto i=w.mVertexId;if(i>=m.base.size())continue;m.posed[i].p+=vec3(g*vec4(m.base[i].p,1))*w.mWeight;m.posed[i].n+=normal*m.base[i].n*w.mWeight;weights[i]+=w.mWeight;}}mat4 g=globals.at(m.node->mName.C_Str());for(size_t i=0;i<m.base.size();++i){auto& v=m.posed[i];if(weights[i]>0){v.p/=weights[i];v.n=normalize(v.n);}else{v.p=vec3(g*vec4(m.base[i].p,1));v.n=normalize(transpose(inverse(mat3(g)))*m.base[i].n);}}glBindBuffer(GL_ARRAY_BUFFER,m.vbo);glBufferSubData(GL_ARRAY_BUFFER,0,m.posed.size()*sizeof(Vertex),m.posed.data());}}
+};
+int main(int argc,char** argv){try{if(!glfwInit())throw std::runtime_error("GLFW init failed");glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);auto w=glfwCreateWindow(1280,720,"LeoGL - OpenGL",nullptr,nullptr);if(!w)throw std::runtime_error("Window failed");glfwMakeContextCurrent(w);glewExperimental=GL_TRUE;if(glewInit()!=GLEW_OK)throw std::runtime_error("GLEW failed");glfwSwapInterval(1);glEnable(GL_DEPTH_TEST);GLuint p=program();auto path=argc>1?std::filesystem::path(argv[1]):std::filesystem::absolute(argv[0]).parent_path()/"assets/MS-Leo_Sketchfab.glb";Model model(path.string());Mesh floor;floor.base={{{-50,0,-50},{0,1,0},{0,0}},{{50,0,-50},{0,1,0},{1,0}},{{50,0,50},{0,1,0},{1,1}},{{-50,0,50},{0,1,0},{0,1}}};floor.tex=model.white;floor.tint={.24f,.32f,.25f,1};upload(floor,{0,2,1,0,3,2});vec3 pos(0);float yaw=0,cam=0;double last=glfwGetTime(),clock=0;int run=-1;
+std::string requested=argc>2?argv[2]:"running.001";
+for(unsigned i=0;i<model.scene->mNumAnimations;++i){
+    std::string name=model.scene->mAnimations[i]->mName.C_Str();
+    if(name==requested){run=static_cast<int>(i);break;}
+}
+if(run<0){
+    std::cerr<<"Animation not found: "<<requested<<"\n";
+    unsigned best=0;
+    for(unsigned i=0;i<model.scene->mNumAnimations;++i){
+        auto a=model.scene->mAnimations[i];
+        std::string name=a->mName.C_Str();
+        if(name.rfind("running",0)==0 && (run<0 || a->mNumChannels>best)){
+            run=static_cast<int>(i);best=a->mNumChannels;
+        }
+    }
+}
+if(run<0 && model.scene->mNumAnimations)run=0;
+if(run>=0)std::cout<<"Selected animation: "<<model.scene->mAnimations[run]->mName.C_Str()<<"\n";
+else std::cerr<<"No running animation found\n";
+bool nextWasDown=false, uvWasDown=false, flipUV=!model.fbx; bool debugWasDown=false; int debugMode=0;
+auto key=[&](int k){return glfwGetKey(w,k)==GLFW_PRESS;};while(!glfwWindowShouldClose(w)){glfwPollEvents();bool debugDown=key(GLFW_KEY_F5);if(debugDown&&!debugWasDown){debugMode=(debugMode+1)%4;const char* modes[]={"Lit","Texture only","Gray","Normals"};std::cout<<"Render mode: "<<modes[debugMode]<<"\n";}debugWasDown=debugDown;bool uvDown=key(GLFW_KEY_F4);if(uvDown&&!uvWasDown){flipUV=!flipUV;std::cout<<"UV flip: "<<flipUV<<"\n";}uvWasDown=uvDown;bool nextDown=key(GLFW_KEY_F2);if(nextDown&&!nextWasDown&&model.scene->mNumAnimations){run=(run+1)%static_cast<int>(model.scene->mNumAnimations);clock=0;std::cout<<"Selected animation: "<<model.scene->mAnimations[run]->mName.C_Str()<<"\n";}nextWasDown=nextDown;double now=glfwGetTime();float dt=float(std::min(now-last,.05));last=now;if(key(GLFW_KEY_ESCAPE))glfwSetWindowShouldClose(w,1);cam+=(key(GLFW_KEY_RIGHT)-key(GLFW_KEY_LEFT))*dt*1.8f;vec3 forward(sin(cam),0,-cos(cam)),right(cos(cam),0,sin(cam));vec3 d=forward*float(key(GLFW_KEY_W)-key(GLFW_KEY_S))+right*float(key(GLFW_KEY_D)-key(GLFW_KEY_A));bool moving=length(d)>.01f;if(moving){d=normalize(d);pos+=d*dt*(key(GLFW_KEY_LEFT_SHIFT)?6.f:3.f);yaw=atan2(d.x,d.z);clock+=dt*(key(GLFW_KEY_LEFT_SHIFT)?1.5:1.0);}else if(key(GLFW_KEY_F3))clock+=dt;else clock=0;const aiAnimation* a=(moving||key(GLFW_KEY_F3))&&run>=0?model.scene->mAnimations[run]:nullptr;model.pose(a,clock);int width,height;glfwGetFramebufferSize(w,&width,&height);if(height==0)continue;glViewport(0,0,width,height);glClearColor(.15f,.21f,.3f,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);glUseProgram(p);glUniform1i(glGetUniformLocation(p,"flipUV"),flipUV?1:0);mat4 vp=perspective(radians(55.f),float(width)/height,.1f,150.f)*lookAt(pos-forward*7.f+vec3(0,4,0),pos+vec3(0,1.2f,0),vec3(0,1,0));auto draw=[&](Mesh& m,mat4 world){mat4 mvp=vp*world;glUniformMatrix4fv(glGetUniformLocation(p,"mvp"),1,GL_FALSE,value_ptr(mvp));glUniformMatrix4fv(glGetUniformLocation(p,"model"),1,GL_FALSE,value_ptr(world));glUniform4fv(glGetUniformLocation(p,"tint"),1,value_ptr(m.tint));glBindTexture(GL_TEXTURE_2D,m.tex);glBindVertexArray(m.vao);glDrawElements(GL_TRIANGLES,m.count,GL_UNSIGNED_INT,nullptr);};glUniform1i(glGetUniformLocation(p,"debugMode"),0);draw(floor,mat4(1));glUniform1i(glGetUniformLocation(p,"debugMode"),debugMode);mat4 world=translate(mat4(1),pos)*rotate(mat4(1),yaw,vec3(0,1,0))*scale(mat4(1),vec3(model.scale))*translate(mat4(1),-model.center);for(auto& m:model.meshes)draw(m,world);glfwSwapBuffers(w);}glfwTerminate();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';glfwTerminate();return 1;}}
