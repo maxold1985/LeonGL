@@ -82,6 +82,82 @@ void load(const aiNode* node){
 void hierarchy(const aiNode* n,mat4 parent,double t){mat4 local=matrix(n->mTransformation);auto it=channels.find(n->mName.C_Str());if(it!=channels.end()){auto a=it->second;aiVector3D s,p;aiQuaternion r;n->mTransformation.Decompose(s,r,p);vec3 P=sample(a->mPositionKeys,a->mNumPositionKeys,t,v3(p),v3),S=sample(a->mScalingKeys,a->mNumScalingKeys,t,v3(s),v3);quat R=sample(a->mRotationKeys,a->mNumRotationKeys,t,q4(r),q4);local=translate(mat4(1),P)*mat4_cast(R)*glm::scale(mat4(1),S);}mat4 g=parent*local;globals[n->mName.C_Str()]=g;for(unsigned i=0;i<n->mNumChildren;++i)hierarchy(n->mChildren[i],g,t);}
 void pose(const aiAnimation* a,double seconds){channels.clear();double t=0;if(a){double rate=a->mTicksPerSecond>0?a->mTicksPerSecond:25;t=a->mDuration>0?std::fmod(seconds*rate,a->mDuration):0;for(unsigned i=0;i<a->mNumChannels;++i)channels[a->mChannels[i]->mNodeName.C_Str()]=a->mChannels[i];}hierarchy(scene->mRootNode,mat4(1),t);for(auto& m:meshes){m.posed=m.base;std::vector<float> weights(m.base.size(),0);for(auto& v:m.posed){v.p=vec3(0);v.n=vec3(0);}for(unsigned b=0;b<m.src->mNumBones;++b){auto bone=m.src->mBones[b];mat4 g=globals.at(bone->mName.C_Str())*matrix(bone->mOffsetMatrix);mat3 normal=transpose(inverse(mat3(g)));for(unsigned k=0;k<bone->mNumWeights;++k){auto w=bone->mWeights[k];auto i=w.mVertexId;if(i>=m.base.size())continue;m.posed[i].p+=vec3(g*vec4(m.base[i].p,1))*w.mWeight;m.posed[i].n+=normal*m.base[i].n*w.mWeight;weights[i]+=w.mWeight;}}mat4 g=globals.at(m.node->mName.C_Str());for(size_t i=0;i<m.base.size();++i){auto& v=m.posed[i];if(weights[i]>0){v.p/=weights[i];v.n=normalize(v.n);}else{v.p=vec3(g*vec4(m.base[i].p,1));v.n=normalize(transpose(inverse(mat3(g)))*m.base[i].n);}}glBindBuffer(GL_ARRAY_BUFFER,m.vbo);glBufferSubData(GL_ARRAY_BUFFER,0,m.posed.size()*sizeof(Vertex),m.posed.data());}}
 };
+
+// Procedural city: static geometry grouped by material, no external assets.
+struct City {
+    struct Batch { Mesh mesh; std::vector<unsigned> indices; };
+    struct Bounds { float x0,x1,z0,z1; };
+    std::vector<Batch> batches;
+    std::vector<Bounds> buildings;
+    static constexpr float extent=60.0f;
+    void face(Batch& b,vec3 a,vec3 c,vec3 d,vec3 e,vec3 n) {
+        unsigned k=static_cast<unsigned>(b.mesh.base.size());
+        b.mesh.base.insert(b.mesh.base.end(),{{a,n,{0,0}},{c,n,{1,0}},{d,n,{1,1}},{e,n,{0,1}}});
+        b.indices.insert(b.indices.end(),{k,k+1,k+2,k,k+2,k+3});
+    }
+    void box(int m,float x,float y,float z,float w,float h,float depth) {
+        auto& b=batches[m];float l=x-w/2,r=x+w/2,f=z-depth/2,k=z+depth/2,t=y+h;
+        face(b,{l,t,f},{l,t,k},{r,t,k},{r,t,f},{0,1,0});
+        face(b,{l,y,k},{l,y,f},{l,t,f},{l,t,k},{-1,0,0});
+        face(b,{r,y,f},{r,y,k},{r,t,k},{r,t,f},{1,0,0});
+        face(b,{l,y,f},{r,y,f},{r,t,f},{l,t,f},{0,0,-1});
+        face(b,{r,y,k},{l,y,k},{l,t,k},{r,t,k},{0,0,1});
+    }
+    explicit City(GLuint white) {
+        const vec4 colors[]={{.16f,.18f,.21f,1},{.55f,.57f,.59f,1},{.86f,.75f,.39f,1},{.38f,.45f,.51f,1},{.54f,.49f,.43f,1},{.32f,.36f,.42f,1},{.13f,.26f,.36f,1},{.76f,.87f,.92f,1}};
+        batches.resize(8);
+        for(int i=0;i<8;++i){batches[i].mesh.tex=white;batches[i].mesh.tint=colors[i];}
+        box(0,0,-.12f,0,120,.12f,120);
+        for(int x=-3;x<3;++x)for(int z=-3;z<3;++z){
+            float cx=(x+.5f)*20,cz=(z+.5f)*20;
+            box(1,cx,0,cz,13,.12f,13);
+            if((x==0||x==-1)&&(z==0||z==-1))continue; // central plaza
+            unsigned hash=static_cast<unsigned>((x+3)*37+(z+3)*71);
+            for(int i=0;i<2;++i){
+                float bx=cx+(i?3.2f:-3.2f),bz=cz;
+                float h=6.f+float((hash*17+i*31)%19);
+                int material=3+int((hash+i)%3);
+                box(material,bx,.12f,bz,5.5f,h,10.f);
+                box(5,bx,h+.12f,bz,5.8f,.32f,10.3f);
+                buildings.push_back({bx-2.75f,bx+2.75f,bz-5,bz+5});
+                for(float y=1.1f;y<h-.6f;y+=1.8f){
+                    for(float u=-1.8f;u<=1.8f;u+=1.8f){
+                        box(6,bx+u,y,bz-5.025f,1.1f,.9f,.05f);
+                        box(6,bx+u,y,bz+5.025f,1.1f,.9f,.05f);
+                    }
+                    for(float u=-3.6f;u<=3.6f;u+=1.8f){
+                        box(6,bx-2.775f,y,bz+u,.05f,.9f,1.1f);
+                        box(6,bx+2.775f,y,bz+u,.05f,.9f,1.1f);
+                    }
+                }
+            }
+        }
+        for(int road=-2;road<=2;++road)for(int segment=-3;segment<3;++segment){
+            float r=road*20.f,c=(segment+.5f)*20.f;
+            for(int j=-2;j<=2;++j){
+                box(2,r,.005f,c+j*2.4f,.15f,.015f,1.2f);
+                box(2,c+j*2.4f,.005f,r,1.2f,.015f,.15f);
+            }
+            for(int j=-3;j<=3;++j){
+                box(7,r+j*.65f,.005f,c-6.8f,.32f,.015f,1.25f);
+                box(7,c-6.8f,.005f,r+j*.65f,1.25f,.015f,.32f);
+            }
+        }
+        for(auto& b:batches)if(!b.indices.empty())upload(b.mesh,b.indices);
+    }
+    bool blocked(vec3 p) const {
+        constexpr float radius=.65f;
+        if(std::abs(p.x)>extent-radius||std::abs(p.z)>extent-radius)return true;
+        for(const auto& b:buildings)
+            if(p.x>b.x0-radius&&p.x<b.x1+radius&&p.z>b.z0-radius&&p.z<b.z1+radius)return true;
+        return false;
+    }
+    void move(vec3& p,vec3 delta) const {
+        vec3 next=p;next.x+=delta.x;if(!blocked(next))p.x=next.x;
+        next=p;next.z+=delta.z;if(!blocked(next))p.z=next.z;
+    }
+};
+
 struct OrbitCamera {
     float yaw = 0.0f;
     float pitch = glm::radians(22.0f);
@@ -128,7 +204,7 @@ struct OrbitCamera {
     }
 };
 
-int main(int argc,char** argv){try{if(!glfwInit())throw std::runtime_error("GLFW init failed");glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);auto w=glfwCreateWindow(1280,720,"LeoGL - OpenGL",nullptr,nullptr);if(!w)throw std::runtime_error("Window failed");glfwMakeContextCurrent(w);glewExperimental=GL_TRUE;if(glewInit()!=GLEW_OK)throw std::runtime_error("GLEW failed");glfwSwapInterval(1);glEnable(GL_DEPTH_TEST);GLuint p=program();auto path=argc>1?std::filesystem::path(argv[1]):std::filesystem::absolute(argv[0]).parent_path()/"assets/MS-Leo_Sketchfab.glb";Model model(path.string());Mesh floor;floor.base={{{-50,0,-50},{0,1,0},{0,0}},{{50,0,-50},{0,1,0},{1,0}},{{50,0,50},{0,1,0},{1,1}},{{-50,0,50},{0,1,0},{0,1}}};floor.tex=model.white;floor.tint={.24f,.32f,.25f,1};upload(floor,{0,2,1,0,3,2});vec3 pos(0);float yaw=0; OrbitCamera camera; camera.attach(w);double last=glfwGetTime(),clock=0;int run=-1;
+int main(int argc,char** argv){try{if(!glfwInit())throw std::runtime_error("GLFW init failed");glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);auto w=glfwCreateWindow(1280,720,"LeoGL - OpenGL",nullptr,nullptr);if(!w)throw std::runtime_error("Window failed");glfwMakeContextCurrent(w);glewExperimental=GL_TRUE;if(glewInit()!=GLEW_OK)throw std::runtime_error("GLEW failed");glfwSwapInterval(1);glEnable(GL_DEPTH_TEST);GLuint p=program();auto path=argc>1?std::filesystem::path(argv[1]):std::filesystem::absolute(argv[0]).parent_path()/"assets/MS-Leo_Sketchfab.glb";Model model(path.string());City city(model.white);vec3 pos(0);float yaw=0; OrbitCamera camera; camera.attach(w);double last=glfwGetTime(),clock=0;int run=-1;
 // Resolve the exact running clip, including Assimp FBX stack prefixes.
 for (unsigned i = 0; i < model.scene->mNumAnimations; ++i) {
     std::string name = model.scene->mAnimations[i]->mName.C_Str();
@@ -162,7 +238,7 @@ auto key=[&](int k){return glfwGetKey(w,k)==GLFW_PRESS;};while(!glfwWindowShould
         if (moving) {
             direction = glm::normalize(direction);
             const float speed = sprint ? 6.0f : 3.0f;
-            pos += direction * speed * dt;
+            city.move(pos, direction * speed * dt);
             // Model forward axis is assumed to be +Z.
             const float targetYaw = std::atan2(direction.x, direction.z);
             const float deltaYaw = std::remainder(targetYaw - yaw, glm::radians(360.0f));
@@ -177,4 +253,4 @@ auto key=[&](int k){return glfwGetKey(w,k)==GLFW_PRESS;};while(!glfwWindowShould
             clock += dt * (moving && sprint ? 2.0 : 1.0);
         }
         const aiAnimation* a = clip >= 0 ? model.scene->mAnimations[clip] : nullptr;
-        model.pose(a,clock);int width,height;glfwGetFramebufferSize(w,&width,&height);if(height==0)continue;glViewport(0,0,width,height);glClearColor(.15f,.21f,.3f,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);glUseProgram(p);glUniform1i(glGetUniformLocation(p,"flipUV"),flipUV?1:0);mat4 vp=perspective(radians(55.f),float(width)/height,.1f,150.f)*camera.view(pos);auto draw=[&](Mesh& m,mat4 world){mat4 mvp=vp*world;glUniformMatrix4fv(glGetUniformLocation(p,"mvp"),1,GL_FALSE,value_ptr(mvp));glUniformMatrix4fv(glGetUniformLocation(p,"model"),1,GL_FALSE,value_ptr(world));glUniform4fv(glGetUniformLocation(p,"tint"),1,value_ptr(m.tint));glBindTexture(GL_TEXTURE_2D,m.tex);glBindVertexArray(m.vao);glDrawElements(GL_TRIANGLES,m.count,GL_UNSIGNED_INT,nullptr);};glUniform1i(glGetUniformLocation(p,"debugMode"),0);draw(floor,mat4(1));glUniform1i(glGetUniformLocation(p,"debugMode"),debugMode);mat4 world=translate(mat4(1),pos)*rotate(mat4(1),yaw,vec3(0,1,0))*scale(mat4(1),vec3(model.scale))*translate(mat4(1),-model.center);for(auto& m:model.meshes)draw(m,world);glfwSwapBuffers(w);}glfwTerminate();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';glfwTerminate();return 1;}}
+        model.pose(a,clock);int width,height;glfwGetFramebufferSize(w,&width,&height);if(height==0)continue;glViewport(0,0,width,height);glClearColor(.15f,.21f,.3f,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);glUseProgram(p);glUniform1i(glGetUniformLocation(p,"flipUV"),flipUV?1:0);mat4 vp=perspective(radians(55.f),float(width)/height,.1f,150.f)*camera.view(pos);auto draw=[&](Mesh& m,mat4 world){mat4 mvp=vp*world;glUniformMatrix4fv(glGetUniformLocation(p,"mvp"),1,GL_FALSE,value_ptr(mvp));glUniformMatrix4fv(glGetUniformLocation(p,"model"),1,GL_FALSE,value_ptr(world));glUniform4fv(glGetUniformLocation(p,"tint"),1,value_ptr(m.tint));glBindTexture(GL_TEXTURE_2D,m.tex);glBindVertexArray(m.vao);glDrawElements(GL_TRIANGLES,m.count,GL_UNSIGNED_INT,nullptr);};glUniform1i(glGetUniformLocation(p,"debugMode"),0);for(auto& batch:city.batches)if(batch.mesh.count>0)draw(batch.mesh,mat4(1));glUniform1i(glGetUniformLocation(p,"debugMode"),debugMode);mat4 world=translate(mat4(1),pos)*rotate(mat4(1),yaw,vec3(0,1,0))*scale(mat4(1),vec3(model.scale))*translate(mat4(1),-model.center);for(auto& m:model.meshes)draw(m,world);glfwSwapBuffers(w);}glfwTerminate();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';glfwTerminate();return 1;}}
