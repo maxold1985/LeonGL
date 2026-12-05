@@ -205,23 +205,23 @@ struct OrbitCamera {
 };
 
 int main(int argc,char** argv){try{if(!glfwInit())throw std::runtime_error("GLFW init failed");glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);auto w=glfwCreateWindow(1280,720,"LeoGL - OpenGL",nullptr,nullptr);if(!w)throw std::runtime_error("Window failed");glfwMakeContextCurrent(w);glewExperimental=GL_TRUE;if(glewInit()!=GLEW_OK)throw std::runtime_error("GLEW failed");glfwSwapInterval(1);glEnable(GL_DEPTH_TEST);GLuint p=program();auto path=argc>1?std::filesystem::path(argv[1]):std::filesystem::absolute(argv[0]).parent_path()/"assets/MS-Leo_Sketchfab.glb";Model model(path.string());City city(model.white);vec3 pos(0);float yaw=0; OrbitCamera camera; camera.attach(w);double last=glfwGetTime(),clock=0;int run=-1;
-// Resolve the exact running clip, including Assimp FBX stack prefixes.
+// Prefer running.001, but accept other exported running actions.
+int bestScore = -1;
 for (unsigned i = 0; i < model.scene->mNumAnimations; ++i) {
-    std::string name = model.scene->mAnimations[i]->mName.C_Str();
-    if (name == "running.001") { run = static_cast<int>(i); break; }
-}
-if (run < 0) {
-    for (unsigned i = 0; i < model.scene->mNumAnimations; ++i) {
-        std::string name = model.scene->mAnimations[i]->mName.C_Str();
-        auto separator = name.find_last_of("|:");
-        if (separator != std::string::npos && name.substr(separator + 1) == "running.001") {
-            run = static_cast<int>(i);
-            break;
-        }
+    const auto* anim = model.scene->mAnimations[i];
+    std::string name = anim->mName.C_Str();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c){return static_cast<char>(std::tolower(c));});
+    int score = -1;
+    if (name == "running.001") score = 300;
+    else if (name.find("running.001") != std::string::npos) score = 200;
+    else if (name.find("running") != std::string::npos || name.find("run") != std::string::npos) score = 100;
+    if (score >= 0 && anim->mNumChannels > 0 && (score > bestScore || (score == bestScore && anim->mNumChannels > model.scene->mAnimations[run]->mNumChannels))) {
+        run = static_cast<int>(i);
+        bestScore = score;
     }
 }
 if (run >= 0) std::cout << "Running animation: " << model.scene->mAnimations[run]->mName.C_Str() << "\n";
-else std::cerr << "Missing running.001; movement will use bind pose.\n";
+else std::cerr << "No running animation found; check exported action names.\n";
 
 int preview = run >= 0 ? run : (model.scene->mNumAnimations ? 0 : -1);
 int previousClip = -1;
